@@ -9,7 +9,7 @@
 
 ## 在另一台电脑上使用
 
-从 [Releases](https://github.com/GuoYhongyuan/ClashNetMonitor/releases/latest) 下载 Windows x64 压缩包，解压后运行 `ClashNetMonitor.exe`。如需监控 Clash，请按下方说明填写本机的控制地址和密钥；如未安装 Clash，仍可使用本机网络模式。
+从 [Releases](https://github.com/GuoZhongyuan-CUFE/ClashNetMonitor/releases/latest) 下载 Windows x64 压缩包，解压后运行 `ClashNetMonitor.exe`。如需监控 Clash，请按下方说明填写本机的控制地址和密钥；如未安装 Clash，仍可使用本机网络模式。
 
 Codex 额度是可选功能。请在本机打开并登录 Codex Desktop；工具使用本机 Codex 的认证状态查询额度，不要求在工具里另填账号或令牌。
 
@@ -48,17 +48,23 @@ py -3.13 -m venv .venv
 - **节点模式**：显示 Mihomo `/traffic` 的流量，即经过 Clash/Mihomo 的流量。
 - **本机模式**：显示活动物理网卡的总流量；VPN/TUN/虚拟网卡会被排除，避免重复计算。
 
+## 如何看 Codex 的三个绿色百分比
+
+内存占用率后面的三个绿色数字依次是 **五小时窗口刷新进度、五小时剩余额度、每周剩余额度**。例如 `60%   73%   80%` 表示本轮五小时已过去约三小时，五小时额度还剩 73%，周额度还剩 80%。第一个数字反映时间，不是已消耗的额度。
+
+无法取得重置时间时，进度显示为 `—`，不影响两项余量。短暂读取失败时，带 `*` 的数字是上次成功读取的结果；超过缓存期限后，未取得的额度显示为 `--`。关闭 Codex Desktop 后，这三个字段会隐藏。
+
 ## 资源策略
 
 - 网卡或 Mihomo 速度：1 秒采样一次；内存占用率：5 秒采样一次；
-- 检测到 Codex Desktop 正在运行时：每 60 秒读取一次五小时与每周额度余量；读取进程在取得结果后立即退出，不常驻后台；Codex 关闭后，这两项立即隐藏，且不再向 OpenAI 查询；
+- Codex Desktop 运行期间，正常情况下每 60 秒读取一次重置时间和额度余量；查询失败时逐步延长重试间隔。查询进程读取后退出，不常驻后台；
 - Mihomo API 发现：本机模式每 5 秒一次；
 - 节点选择：5 秒一次；节点延迟：20 秒一次；
 - 出口 IP 地理定位：节点切换时立即一次，其后每 10 分钟一次；
 - 本机公网连通性：15 秒一次；
 - 无动画、无浏览器内核；窗口只在文字或颜色发生变化时重绘。故障和恢复记录保存在 `%LOCALAPPDATA%\ClashNetMonitor\monitor.log`，最多保留两份约 32 KB 的日志。
 - Codex 进程检测只保留已核验的桌面进程；每秒核对其存活与创建时间，退出后重新用 Windows 原生快照查找，不缓存所有系统进程；每次快照及时释放。
-- 透明文字使用单通道覆盖率图生成与原版一致的像素；流量连接、Codex 查询管道和读取线程在停止或重配置后明确释放。
+- 透明文字按字段分色绘制；流量连接、Codex 查询管道和读取线程在停止或重配置后明确释放。
 
 ## 任务栏停靠的限制
 
@@ -74,8 +80,8 @@ Windows 11 未提供将第三方文字控件真正嵌入 Explorer 任务栏、�
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install pyinstaller
-.\.venv\Scripts\python.exe -m unittest -v test_monitor_recovery
-if ($LASTEXITCODE -ne 0) { throw "监控恢复测试未通过" }
+.\.venv\Scripts\python.exe -B -m unittest discover -v
+if ($LASTEXITCODE -ne 0) { throw "回归测试未通过" }
 .\.venv\Scripts\python.exe -m PyInstaller --noconsole --onefile --exclude-module numpy --name ClashNetMonitor main.py
 ```
 

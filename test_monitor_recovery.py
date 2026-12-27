@@ -19,6 +19,33 @@ class TickClock:
 
 
 class MonitorRecoveryTests(unittest.TestCase):
+    def test_progress_reaches_overlay_and_stale_numbers_are_marked(self):
+        clock = TickClock(2)
+        worker = main.CodexUsageWorker(clock)
+        worker.client = Mock(process=None)
+        worker.client.fetch_usage_details.side_effect = [
+            (73, 80, 1700007200, 300), RuntimeError("temporary failure")
+        ]
+        with (
+            patch.object(main, "codex_desktop_is_running", return_value=True),
+            patch.object(main, "_codex_desktop_process", object()),
+            patch.object(main.time, "monotonic", side_effect=lambda: clock.now),
+            patch.object(main.time, "time", return_value=1700000000),
+            patch.object(main, "CODEX_USAGE_REFRESH_SECONDS", 1),
+            patch.object(main, "logger"),
+        ):
+            worker.run()
+        state = worker.current()
+        self.assertTrue(state.stale)
+        self.assertEqual(state.progress, 60)
+        snapshot = main.Snapshot(
+            codex_running=state.running, codex_stale=state.stale,
+            codex_five_hour_refresh_progress_percent=state.progress,
+            codex_five_hour_remaining_percent=state.five_hour_remaining_percent,
+            codex_weekly_remaining_percent=state.weekly_remaining_percent,
+        )
+        self.assertTrue(main.format_status_text(snapshot, "taskbar_manual").endswith("60%*  73%*  80%*"))
+
     def test_codex_transport_errors_keep_the_last_value_until_recovery(self):
         clock = TickClock(16)
         worker = main.CodexUsageWorker(clock)
@@ -30,10 +57,10 @@ class MonitorRecoveryTests(unittest.TestCase):
             attempts.append(clock.now)
             if len(attempts) in (2, 3):
                 raise RuntimeError("account/rateLimits/read: RPC error -32603")
-            return (83, 71) if len(attempts) == 1 else (81, 69)
+            return (83, 71, None, None) if len(attempts) == 1 else (81, 69, None, None)
 
         worker.client = Mock(process=None)
-        worker.client.fetch_remaining_percentages.side_effect = fetch
+        worker.client.fetch_usage_details.side_effect = fetch
         with (
             patch.object(main, "codex_desktop_is_running", return_value=True),
             patch.object(main, "_codex_desktop_process", object()),
@@ -58,14 +85,14 @@ class MonitorRecoveryTests(unittest.TestCase):
             return True
 
         worker.client = Mock(process=None)
-        worker.client.fetch_remaining_percentages.side_effect = [(83, 71), (70, 65)]
+        worker.client.fetch_usage_details.side_effect = [(83, 71, None, None), (70, 65, None, None)]
         with (
             patch.object(main, "codex_desktop_is_running", side_effect=detect),
             patch.object(main, "_codex_desktop_process", None),
             patch.object(main.time, "monotonic", side_effect=lambda: clock.now),
         ):
             worker.run()
-        self.assertEqual(worker.client.fetch_remaining_percentages.call_count, 2)
+        self.assertEqual(worker.client.fetch_usage_details.call_count, 2)
         self.assertEqual(worker.current(), main.CodexUsageSnapshot(True, 70, 65))
 
     def test_controller_recheck_keeps_working_traffic_socket(self):

@@ -12,6 +12,7 @@ import http.client
 import ipaddress
 import json
 import logging
+import math
 import os
 import queue
 import shutil
@@ -32,7 +33,7 @@ import tkinter as tk
 import ctypes
 from ctypes import wintypes
 
-from PIL import Image, ImageColor, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageColor, ImageDraw, ImageFont
 import psutil
 import websocket
 
@@ -44,6 +45,8 @@ DEFAULT_TEST_URL = "https://cp.cloudflare.com/generate_204"
 GEOLOCATION_URL = "https://ipwho.is/?fields=success,ip,country,region,city&lang=zh-CN"
 CODEX_DESKTOP_ROOT = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "OpenAI" / "Codex"
 CODEX_USAGE_REFRESH_SECONDS = 60
+FIVE_HOUR_WINDOW_SECONDS = 5 * 3600
+CODEX_USAGE_COLOR = "#3fb950"
 CODEX_USAGE_RETRY_SECONDS = 10
 CODEX_USAGE_MAX_STALE_SECONDS = 300
 EXIT_LOOKUP_RETRY_SECONDS = 20
@@ -149,6 +152,12 @@ class Snapshot:
     exit_ip: str = ""
     exit_stale: bool = False
     memory_percent: int | None = None
+    codex_running: bool = False
+    codex_stale: bool = False
+    codex_five_hour_remaining_percent: int | None = None
+    codex_weekly_remaining_percent: int | None = None
+    codex_five_hour_refresh_progress_percent: int | None = None
+
 
 
 def format_rate(value: float) -> str:
@@ -176,6 +185,92 @@ def latency_color(value: int | None) -> str:
 def memory_percent() -> int:
     """Return current physical-memory use as Task Manager-style percentage."""
     return int(round(psutil.virtual_memory().percent))
+
+
+def _is_finite_number(value: object) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def _normalize_optional_int(value: object) -> int | None:
+    if not _is_finite_number(value):
+        return None
+    return int(value)
+
+
+def calculate_five_hour_refresh_progress(
+    resets_at: int | float | None,
+    now: float | None = None,
+    window_seconds: float = FIVE_HOUR_WINDOW_SECONDS,
+) -> int | None:
+    """Calculate integer refresh progress percent until the next 5-hour reset.
+
+    Returns None and logs a warning on missing/invalid inputs or clock skew.
+    """
+    if resets_at is None or not _is_finite_number(resets_at) or float(resets_at) <= 0:
+        logger.warning("无法计算五小时刷新进度：resets_at 无效 (%r)", resets_at)
+        return None
+    if not _is_finite_number(window_seconds) or float(window_seconds) <= 0:
+        logger.warning("无法计算五小时刷新进度：window_seconds 无效 (%r)", window_seconds)
+        return None
+    current = time.time() if now is None else now
+    if not _is_finite_number(current):
+        logger.warning("无法计算五小时刷新进度：当前时间无效 (%r)", current)
+        return None
+    remaining_seconds = float(resets_at) - float(current)
+    if remaining_seconds < 0:
+        logger.warning(
+            "无法计算五小时刷新进度：剩余时间为负 (resets_at=%r, now=%r, remaining=%r)",
+            resets_at,
+            current,
+            remaining_seconds,
+        )
+        return None
+    elapsed_seconds = float(window_seconds) - remaining_seconds
+    if elapsed_seconds < 0:
+        logger.warning(
+            "无法计算五小时刷新进度：已过时间为负 (resets_at=%r, now=%r, window_seconds=%r, elapsed=%r)",
+            resets_at,
+            current,
+            window_seconds,
+            elapsed_seconds,
+        )
+        return None
+    raw_percent = (elapsed_seconds / float(window_seconds)) * 100.0
+    return max(0, min(100, int(math.floor(raw_percent + 0.5))))
+
+
+def format_five_hour_refresh_progress(progress_percent: int | None) -> str:
+    """Format the 5-hour refresh progress as a compact percentage."""
+    if progress_percent is None:
+        return "—"
+    return f"{progress_percent}%"
+
+
+def format_status_segments(snapshot: Snapshot, dock_mode: str) -> tuple[tuple[str, str], ...]:
+    """Build colored (text, hex_color) segments for the overlay."""
+    latency = "--" if snapshot.latency_ms is None else f"{snapshot.latency_ms}ms"
+    memory = "--%" if snapshot.memory_percent is None else f"{snapshot.memory_percent}%"
+    main_color = latency_color(snapshot.latency_ms)
+    if dock_mode in {"above_taskbar", "above_tray"}:
+        sep = "   "
+        base_text = f"{snapshot.name}{sep}{latency}{sep}↑ {format_rate(snapshot.up_bps)}{sep}↓ {format_rate(snapshot.down_bps)}{sep}{memory}"
+    else:
+        sep = "  "
+        name = snapshot.name if len(snapshot.name) <= 8 else f"{snapshot.name[:7]}…"
+        base_text = f"{name}{sep}{latency}{sep}↑{format_rate(snapshot.up_bps).replace('/s', '')}{sep}↓{format_rate(snapshot.down_bps).replace('/s', '')}{sep}{memory}"
+    if not snapshot.codex_running:
+        return ((base_text, main_color),)
+    refresh_progress = format_five_hour_refresh_progress(snapshot.codex_five_hour_refresh_progress_percent)
+    five_hour = "--" if snapshot.codex_five_hour_remaining_percent is None else f"{snapshot.codex_five_hour_remaining_percent}%"
+    weekly = "--" if snapshot.codex_weekly_remaining_percent is None else f"{snapshot.codex_weekly_remaining_percent}%"
+    mark = "*" if snapshot.codex_stale else ""
+    codex_text = f"{sep}{refresh_progress}{mark}{sep}{five_hour}{mark}{sep}{weekly}{mark}"
+    return ((base_text, main_color), (codex_text, CODEX_USAGE_COLOR))
+
+
+def format_status_text(snapshot: Snapshot, dock_mode: str) -> str:
+    """Build the plain overlay status text while preserving existing field formats."""
+    return "".join(chunk for chunk, _ in format_status_segments(snapshot, dock_mode))
 
 
 class PROCESSENTRY32W(ctypes.Structure):
@@ -369,16 +464,28 @@ class CodexUsageClient:
                 raise RuntimeError(f"{method}: invalid response")
             return result
 
-    def fetch_remaining_percentages(self) -> tuple[int, int]:
+    def _read_rate_limits(self) -> tuple[dict, dict]:
         self.start()
         result = self._request("account/rateLimits/read", None)
         limits = (result.get("rateLimitsByLimitId") or {}).get("codex") or result.get("rateLimits") or {}
         primary, secondary = limits.get("primary") or {}, limits.get("secondary") or {}
         if "usedPercent" not in primary or "usedPercent" not in secondary:
             raise RuntimeError("Codex 未返回完整的五小时或每周额度")
+        return primary, secondary
+
+    def fetch_remaining_percentages(self) -> tuple[int, int]:
+        primary, secondary = self._read_rate_limits()
         five_hour = max(0, min(100, 100 - int(primary["usedPercent"])))
         weekly = max(0, min(100, 100 - int(secondary["usedPercent"])))
         return five_hour, weekly
+
+    def fetch_usage_details(self) -> tuple[int, int, int | None, int | None]:
+        primary, secondary = self._read_rate_limits()
+        five_hour = max(0, min(100, 100 - int(primary["usedPercent"])))
+        weekly = max(0, min(100, 100 - int(secondary["usedPercent"])))
+        resets_at = _normalize_optional_int(primary.get("resetsAt"))
+        window_mins = _normalize_optional_int(primary.get("windowDurationMins"))
+        return five_hour, weekly, resets_at, window_mins
 
     def close(self) -> None:
         process = self.process
@@ -408,6 +515,7 @@ class CodexUsageSnapshot:
     weekly_remaining_percent: int | None = None
     stale: bool = False
     failed: bool = False
+    progress: int | None = None
 
 
 class CodexUsageWorker(threading.Thread):
@@ -432,6 +540,7 @@ class CodexUsageWorker(threading.Thread):
         next_usage = 0.0
         retry_delay = CODEX_USAGE_RETRY_SECONDS
         last_values: tuple[int, int] | None = None
+        progress = None
         last_success = 0.0
         last_error = ""
         desktop_process = None
@@ -457,9 +566,13 @@ class CodexUsageWorker(threading.Thread):
                 now = time.monotonic()
                 if now >= next_usage:
                     try:
-                        last_values = self.client.fetch_remaining_percentages()
+                        five_hour, weekly, reset, minutes = self.client.fetch_usage_details()
+                        progress = (calculate_five_hour_refresh_progress(
+                            reset, window_seconds=minutes * 60 if minutes is not None else FIVE_HOUR_WINDOW_SECONDS
+                        ) if reset is not None else None)
+                        last_values = (five_hour, weekly)
                         last_success = time.monotonic()
-                        self.set_state(CodexUsageSnapshot(True, *last_values))
+                        self.set_state(CodexUsageSnapshot(True, *last_values, progress=progress))
                         if last_error:
                             logger.info("Codex 额度查询已恢复")
                             last_error = ""
@@ -474,7 +587,7 @@ class CodexUsageWorker(threading.Thread):
                         failed_at = time.monotonic()
                         can_reuse = last_values is not None and failed_at - last_success < CODEX_USAGE_MAX_STALE_SECONDS
                         if can_reuse:
-                            self.set_state(CodexUsageSnapshot(True, *last_values, stale=True, failed=True))
+                            self.set_state(CodexUsageSnapshot(True, *last_values, stale=True, failed=True, progress=progress))
                         else:
                             self.set_state(CodexUsageSnapshot(running=True, failed=True))
                         next_usage = failed_at + retry_delay
@@ -1144,28 +1257,60 @@ class AlphaTextOverlay:
         return tuple([value * channel // 255 for value in range(256)]
                      for channel in ImageColor.getrgb(color))
 
+    _CLICKABLE_ALPHA_TABLE = [max(1, value) for value in range(256)]
+
     @classmethod
-    def rasterize(cls, text: str, color: str, dpi: int) -> tuple[bytes, int, int]:
-        """Create one premultiplied BGRA frame for UpdateLayeredWindow."""
+    def rasterize_segments(cls, segments: tuple[tuple[str, str], ...], dpi: int) -> tuple[bytes, int, int]:
+        """Create one premultiplied BGRA frame supporting per-segment colors."""
+        non_empty = tuple((chunk, color) for chunk, color in segments if chunk)
+        if not non_empty:
+            non_empty = ((" ", "#e6edf3"),)
+        full_text = "".join(chunk for chunk, _ in non_empty)
         pixel_size = max(1, int(7.5 * dpi / 72 + 0.5))
         padding = max(2, int(RENDER_PADDING_DIP * dpi / 96 + 0.5))
         font = cls._font(pixel_size)
-        bounds = font.getbbox(text, stroke_width=0)
+        bounds = font.getbbox(full_text, stroke_width=0)
         width = max(1, bounds[2] - bounds[0] + padding * 2)
         height = max(1, bounds[3] - bounds[1] + padding * 2)
-        alpha = Image.new("L", (width, height), 0)
-        ImageDraw.Draw(alpha).text((padding - bounds[0], padding - bounds[1]), text, font=font, fill=255)
-        # One coverage mask replaces the RGBA canvas and split-channel copies.
-        # Integer lookup tables preserve the original premultiplied pixels.
-        red, green, blue = cls._color_tables(color)
+        origin_x = padding - bounds[0]
+        origin_y = padding - bounds[1]
+        if len({color for _, color in non_empty}) == 1:
+            alpha = Image.new("L", (width, height), 0)
+            ImageDraw.Draw(alpha).text((origin_x, origin_y), full_text, font=font, fill=255)
+            red, green, blue = cls._color_tables(non_empty[0][1])
+            premultiplied = Image.merge(
+                "RGBA",
+                # Layered windows pass clicks through alpha-zero pixels, including
+                # spaces between letters. A minimum 1/255 coverage makes the whole
+                # compact rectangle interactive while remaining visually clear.
+                (alpha.point(red), alpha.point(green), alpha.point(blue), alpha.point(cls._CLICKABLE_ALPHA_TABLE)),
+            )
+            return premultiplied.tobytes("raw", "BGRA"), width, height
+        red_ch = Image.new("L", (width, height), 0)
+        green_ch = Image.new("L", (width, height), 0)
+        blue_ch = Image.new("L", (width, height), 0)
+        alpha_ch = Image.new("L", (width, height), 0)
+        prefix = ""
+        for chunk, color in non_empty:
+            mask = Image.new("L", (width, height), 0)
+            offset_x = font.getlength(prefix) if prefix else 0.0
+            ImageDraw.Draw(mask).text((origin_x + offset_x, origin_y), chunk, font=font, fill=255)
+            red, green, blue = cls._color_tables(color)
+            red_ch = ImageChops.add(red_ch, mask.point(red))
+            green_ch = ImageChops.add(green_ch, mask.point(green))
+            blue_ch = ImageChops.add(blue_ch, mask.point(blue))
+            alpha_ch = ImageChops.add(alpha_ch, mask)
+            prefix += chunk
         premultiplied = Image.merge(
             "RGBA",
-            # Layered windows pass clicks through alpha-zero pixels, including
-            # spaces between letters. A minimum 1/255 coverage makes the whole
-            # compact rectangle interactive while remaining visually clear.
-            (alpha.point(red), alpha.point(green), alpha.point(blue), alpha.point([max(1, value) for value in range(256)])),
+            (red_ch, green_ch, blue_ch, alpha_ch.point(cls._CLICKABLE_ALPHA_TABLE)),
         )
         return premultiplied.tobytes("raw", "BGRA"), width, height
+
+    @classmethod
+    def rasterize(cls, text: str, color: str, dpi: int) -> tuple[bytes, int, int]:
+        """Create one premultiplied BGRA frame for UpdateLayeredWindow."""
+        return cls.rasterize_segments(((text, color),), dpi)
 
     @classmethod
     def _window_proc(cls, hwnd, message, wparam, lparam):
@@ -1326,6 +1471,7 @@ class OverlayApp:
         self.codex_usage = CodexUsageWorker(self.codex_stop_event)
         self.latest_network = Snapshot()
         self.paused = False
+        self.last_segments = ()
         self.last_text = ""
         self.render_error = None
         self.record_status = "--record-status" in sys.argv
@@ -1392,11 +1538,13 @@ class OverlayApp:
             return monitor.rcWork.right - width - right_inset, monitor.rcWork.bottom - height - taskbar_gap
         return self.root.winfo_screenwidth() - width - right_inset, self.root.winfo_screenheight() - height - 48
 
-    def render_overlay(self, text: str, color: str) -> None:
+    def render_overlay(self, text: str, color: str, segments: tuple[tuple[str, str], ...] | None = None) -> None:
         """Render directly to a per-pixel alpha window, without any background."""
         monitor = target_monitor()
         dpi = target_monitor_dpi(monitor)
-        frame, width, height = self.alpha_overlay.rasterize(text, color, dpi)
+        if segments is None:
+            segments = self.last_segments if self.last_segments and text == self.last_text else ((text, color),)
+        frame, width, height = self.alpha_overlay.rasterize_segments(segments, dpi)
         x, y = self.overlay_position(width, height, dpi)
         if (self.settings.dock_mode == "taskbar_manual" and self.settings.manual_right is None
                 and self.alpha_overlay.drag_position is None and text != "正在检测网络…"):
@@ -1410,7 +1558,8 @@ class OverlayApp:
     def render_at(self, text: str, color: str, x: int, y: int) -> None:
         """Repaint at explicit physical coordinates while Alt-dragging."""
         dpi = target_monitor_dpi(target_monitor())
-        frame, width, height = self.alpha_overlay.rasterize(text, color, dpi)
+        segments = self.last_segments if self.last_segments and text == self.last_text else ((text, color),)
+        frame, width, height = self.alpha_overlay.rasterize_segments(segments, dpi)
         self.alpha_overlay.paint(frame, width, height, x, y)
 
     def place_detail_window(self, window: Toplevel) -> None:
@@ -1448,22 +1597,16 @@ class OverlayApp:
             if not self.paused:
                 snapshot = self.latest_network
                 usage = self.codex_usage.current()
-                latency = "--" if snapshot.latency_ms is None else f"{snapshot.latency_ms}ms"
-                memory = "--%" if snapshot.memory_percent is None else f"{snapshot.memory_percent}%"
-                codex_usage = ""
-                if usage.running:
-                    five_hour = "--" if usage.five_hour_remaining_percent is None else f"{usage.five_hour_remaining_percent}%"
-                    weekly = "--" if usage.weekly_remaining_percent is None else f"{usage.weekly_remaining_percent}%"
-                    stale = "*" if usage.stale else ""
-                    codex_usage = f"   {five_hour}{stale}   {weekly}{stale}"
-                if self.settings.dock_mode in {"above_taskbar", "above_tray"}:
-                    text = f"{snapshot.name}   {latency}   ↑ {format_rate(snapshot.up_bps)}   ↓ {format_rate(snapshot.down_bps)}   {memory}{codex_usage}"
-                else:
-                    name = snapshot.name if len(snapshot.name) <= 8 else f"{snapshot.name[:7]}…"
-                    text = f"{name}  {latency}  ↑{format_rate(snapshot.up_bps).replace('/s', '')}  ↓{format_rate(snapshot.down_bps).replace('/s', '')}  {memory}{codex_usage}"
-                color = latency_color(snapshot.latency_ms)
+                frame = replace(snapshot, codex_running=usage.running, codex_stale=usage.stale,
+                                codex_five_hour_remaining_percent=usage.five_hour_remaining_percent,
+                                codex_weekly_remaining_percent=usage.weekly_remaining_percent,
+                                codex_five_hour_refresh_progress_percent=usage.progress)
+                segments = format_status_segments(frame, self.settings.dock_mode)
+                text = "".join(chunk for chunk, _ in segments)
+                color = segments[0][1]
                 if text != self.last_text or color != self.last_color:
-                    self.render_overlay(text, color)
+                    self.render_overlay(text, color, segments)
+                    self.last_segments = segments
                     self.last_text = text
                     self.last_color = color
                 detail = snapshot.detail
